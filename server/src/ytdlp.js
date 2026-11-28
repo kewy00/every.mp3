@@ -591,23 +591,45 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
     }
   };
 
+  const preferSoundCloudForSpotify = Boolean(
+    searchQuery &&
+      (process.env.RENDER || process.env.BGUTIL_POT_URL) &&
+      !hasCookiesConfigured() &&
+      !(process.env.YTDLP_PROXY || '').trim()
+  );
+  let hasTriedYouTube = !preferSoundCloudForSpotify;
+  let hasTriedSoundCloud = preferSoundCloudForSpotify;
+
   const startAttempt = (ytOpts = {}, attemptStage = 'primary') => {
-    const isSoundCloudFallback = attemptStage === 'soundcloud';
+    const isSoundCloudStage = attemptStage === 'soundcloud';
     const cleanQuery = String(searchQuery || '')
       .replace(/\bofficial\s+audio\b/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
 
-    const args = isSoundCloudFallback
+    const args = isSoundCloudStage
       ? buildArgs({}, { targetOverride: `scsearch1:${cleanQuery}`, platformOverride: 'soundcloud' })
       : buildArgs(ytOpts);
 
     const proc = spawn('yt-dlp', args, { windowsHide: true });
     let stderrBuf = '';
+    let timedOut = false;
+
+    // Prevent YouTube cloud tarpits from hanging indefinitely without progress
+    const attemptTimeoutMs = !isSoundCloudStage && basePlatformKey === 'youtube' ? 28000 : 120000;
+    let progressStarted = false;
+    const stallTimer = setTimeout(() => {
+      if (!progressStarted) {
+        timedOut = true;
+        stderrBuf += '\nERROR: Tiempo de espera agotado conectando con YouTube (IP limitada en servidor).\n';
+        proc.kill('SIGKILL');
+      }
+    }, attemptTimeoutMs);
 
     proc.stdout.on('data', (chunk) => {
-      chunk
-        .toString()
+      const text = chunk.toString();
+      if (text.includes('[download]')) progressStarted = true;
+      text
         .split(/\r?\n/)
         .filter(Boolean)
         .forEach(parseLine);
@@ -615,19 +637,39 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
 
     proc.stderr.on('data', (chunk) => {
       const text = chunk.toString();
+      if (text.includes('[download]')) progressStarted = true;
       stderrBuf += text;
       text.split(/\r?\n/).filter(Boolean).forEach(parseLine);
     });
 
     proc.on('error', (err) => {
+      clearTimeout(stallTimer);
       job.status = 'error';
       job.error = `Error al iniciar yt-dlp: ${err.message}`;
       emitUpdate();
     });
 
     proc.on('close', async (code) => {
+      clearTimeout(stallTimer);
       if (code !== 0) {
-        if (attemptStage === 'primary' && shouldRetryYouTube(stderrBuf, basePlatformKey)) {
+        // If Spotify started on SoundCloud and didn't find a match, fall back to YouTube
+        if (isSoundCloudStage && searchQuery && attemptStage === 'soundcloud' && !hasTriedYouTube) {
+          hasTriedYouTube = true;
+          console.warn(`[yt-dlp] SoundCloud no encontró resultado para Spotify ("${cleanQuery}"), probando YouTube...`);
+          await cleanupJobDir();
+          job.progress = 0;
+          job.speed = '';
+          job.phase = 'Buscando audio alternativo en YouTube...';
+          emitUpdate();
+          startAttempt({}, 'yt-primary');
+          return;
+        }
+
+        if (
+          (attemptStage === 'primary' || attemptStage === 'yt-primary') &&
+          !timedOut &&
+          shouldRetryYouTube(stderrBuf, basePlatformKey)
+        ) {
           const fallbackOpts = getYouTubeFallbackOptions(stderrBuf);
           console.warn(
             `[yt-dlp] download falló, reintentando con client=${fallbackOpts.playerClientOverride}, skipWebpage=${fallbackOpts.skipWebpage}, impersonate=${fallbackOpts.impersonateOverride || 'none'}...`
@@ -641,8 +683,9 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
           return;
         }
 
-        // Spotify fallback: if YouTube fails (e.g. 429 on cloud IP), search SoundCloud automatically
-        if (searchQuery && cleanQuery && !isSoundCloudFallback) {
+        // Spotify fallback: if YouTube failed first, try SoundCloud
+        if (searchQuery && cleanQuery && !isSoundCloudStage && !hasTriedSoundCloud) {
+          hasTriedSoundCloud = true;
           console.warn(`[yt-dlp] YouTube falló para Spotify ("${cleanQuery}"), probando fallback en SoundCloud...`);
           await cleanupJobDir();
           job.progress = 0;
@@ -653,7 +696,7 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
           return;
         }
 
-        const errPlatform = isSoundCloudFallback ? 'soundcloud' : basePlatformKey;
+        const errPlatform = isSoundCloudStage ? 'soundcloud' : basePlatformKey;
         console.error(`[yt-dlp] download error (${errPlatform}):\n${redactSecrets(stderrBuf)}`);
         job.status = 'error';
         job.error = formatYtDlpError(stderrBuf, errPlatform);
@@ -686,7 +729,11 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
     });
   };
 
-  startAttempt();
+  if (preferSoundCloudForSpotify) {
+    startAttempt({}, 'soundcloud');
+  } else {
+    startAttempt({}, 'primary');
+  }
 
   return job;
 }
