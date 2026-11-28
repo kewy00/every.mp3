@@ -100,100 +100,112 @@ async function ensureLocalOnline(isSpotify = false) {
 }
 
 export async function inspectMediaUrl(url) {
-  const isYT = isYouTubeUrl(url);
-  const isSP = isSpotifyUrl(url);
-
-  let source = 'cloud';
-  if (isYT) {
-    await ensureLocalOnline(false);
-    source = 'local';
-  } else if (isSP) {
-    // Spotify audio download uses YouTube under the hood, so require local engine on PC
-    await ensureLocalOnline(true);
-    source = 'local';
-  }
-
-  let res;
-  try {
-    res = await fetch(apiUrl('/api/inspect', source), {
+  // Cloud-first for ALL platforms (YouTube, Spotify, SoundCloud, TikTok, Instagram)
+  // so it works from any PC or mobile without needing a local server.
+  const tryInspect = async (source) => {
+    const res = await fetch(apiUrl('/api/inspect', source), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url }),
     });
-  } catch {
-    if (source === 'local') {
-      throw new Error(
-        `No se pudo conectar con el motor local (${LOCAL_API_BASE}). Ejecuta "npm run dev:server" en tu PC.`
-      );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'No se pudo analizar este enlace.');
     }
-    throw new Error('No se pudo conectar con el servidor de descargas.');
-  }
+    return { ...data, engineSource: source };
+  };
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || 'No se pudo analizar este enlace.');
+  try {
+    return await tryInspect('cloud');
+  } catch (cloudErr) {
+    // Optional silent fallback: if on PC and the user happens to have the local engine running, retry locally
+    if (CLOUD_API_BASE && !isMobileDevice() && (isYouTubeUrl(url) || isSpotifyUrl(url))) {
+      const localOk = await checkLocalEngineHealth();
+      if (localOk) {
+        return await tryInspect('local');
+      }
+    }
+    throw cloudErr;
   }
-  return { ...data, engineSource: source };
 }
 
 export function startDownloadStream(payload, onProgress) {
   return new Promise(async (resolve, reject) => {
-    try {
-      const needsLocal =
-        payload.engineSource === 'local' || requiresLocalEngine(payload.url, payload.searchQuery);
-      const source = needsLocal ? 'local' : 'cloud';
-
-      if (source === 'local') {
-        await ensureLocalOnline(Boolean(payload.searchQuery));
-      }
-
-      const { engineSource: _ignored, ...bodyPayload } = payload;
-
-      const res = await fetch(apiUrl('/api/download', source), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyPayload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.jobId) {
-        return reject(new Error(data.error || 'No se pudo iniciar la descarga.'));
-      }
-
-      const jobId = data.jobId;
-      const es = new EventSource(apiUrl(`/api/progress/${jobId}`, source));
-
-      es.onmessage = (event) => {
+    const runOnSource = (source) =>
+      new Promise(async (resPromise, rejPromise) => {
         try {
-          const msg = JSON.parse(event.data);
-          onProgress?.(msg);
-          if (msg.status === 'done') {
-            es.close();
-            resolve({
-              jobId,
-              fileUrl: apiUrl(`/api/file/${jobId}`, source),
-              fileName: msg.fileName,
-              fileSize: msg.fileSize,
-            });
-          } else if (msg.status === 'error') {
-            es.close();
-            reject(new Error(msg.error || 'Error en la descarga.'));
-          }
-        } catch {
-          // ignore malformed chunk
-        }
-      };
+          const { engineSource: _ignored, ...bodyPayload } = payload;
 
-      es.onerror = () => {
-        es.close();
-        reject(
-          new Error(
-            source === 'local'
-              ? 'Se perdió la conexión con el motor local de tu PC.'
-              : 'Se perdió la conexión con el servidor de descargas.'
-          )
-        );
-      };
+          const res = await fetch(apiUrl('/api/download', source), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(bodyPayload),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.jobId) {
+            return rejPromise(new Error(data.error || 'No se pudo iniciar la descarga.'));
+          }
+
+          const jobId = data.jobId;
+          const es = new EventSource(apiUrl(`/api/progress/${jobId}`, source));
+
+          es.onmessage = (event) => {
+            try {
+              const msg = JSON.parse(event.data);
+              onProgress?.(msg);
+              if (msg.status === 'done') {
+                es.close();
+                resPromise({
+                  jobId,
+                  fileUrl: apiUrl(`/api/file/${jobId}`, source),
+                  fileName: msg.fileName,
+                  fileSize: msg.fileSize,
+                });
+              } else if (msg.status === 'error') {
+                es.close();
+                rejPromise(new Error(msg.error || 'Error en la descarga.'));
+              }
+            } catch {
+              // ignore malformed chunk
+            }
+          };
+
+          es.onerror = () => {
+            es.close();
+            rejPromise(
+              new Error(
+                source === 'local'
+                  ? 'Se perdió la conexión con el motor local de tu PC.'
+                  : 'Se perdió la conexión con el servidor de descargas.'
+              )
+            );
+          };
+        } catch (err) {
+          rejPromise(err);
+        }
+      });
+
+    const preferredSource = payload.engineSource === 'local' ? 'local' : 'cloud';
+    try {
+      const result = await runOnSource(preferredSource);
+      resolve(result);
     } catch (err) {
+      if (
+        preferredSource === 'cloud' &&
+        CLOUD_API_BASE &&
+        !isMobileDevice() &&
+        requiresLocalEngine(payload.url, payload.searchQuery)
+      ) {
+        const localOk = await checkLocalEngineHealth();
+        if (localOk) {
+          try {
+            const localResult = await runOnSource('local');
+            return resolve(localResult);
+          } catch (localErr) {
+            return reject(localErr);
+          }
+        }
+      }
       reject(err);
     }
   });

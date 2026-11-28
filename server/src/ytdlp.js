@@ -19,6 +19,7 @@ export const jobs = new Map();
 const engineStatus = {
   ytdlpVersion: null,
   impersonateAvailable: false,
+  potProviderAvailable: false,
 };
 
 let cachedEnvCookiesSource = null;
@@ -159,6 +160,11 @@ function getCommonYtDlpArgs(
     if (ytArgs.length > 0) {
       args.push('--extractor-args', `youtube:${ytArgs.join(';')}`);
     }
+
+    const potUrl = (process.env.BGUTIL_POT_URL || '').trim();
+    if (potUrl && engineStatus.potProviderAvailable) {
+      args.push('--extractor-args', `youtubepot-bgutilhttp:base_url=${potUrl}`);
+    }
   }
 
   const extraExtractorArgs = (process.env.YTDLP_EXTRACTOR_ARGS || '').trim();
@@ -247,6 +253,27 @@ async function detectImpersonateSupport() {
   }
 }
 
+async function detectPotProvider() {
+  const potUrl = (process.env.BGUTIL_POT_URL || 'http://127.0.0.1:4416').replace(/\/$/, '');
+  for (let i = 0; i < 4; i++) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${potUrl}/ping`, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        engineStatus.potProviderAvailable = true;
+        console.log(`[yt-dlp] bgutil PO Token provider activo en ${potUrl}`);
+        return;
+      }
+    } catch {
+      // wait briefly if server is still booting
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  engineStatus.potProviderAvailable = false;
+}
+
 export async function initYtDlp() {
   const ver = await execYtDlpSimple(['--version'], 15000);
   if (ver.code === 0 && ver.stdout) {
@@ -256,7 +283,7 @@ export async function initYtDlp() {
     console.warn(`[yt-dlp] no se pudo detectar la versión: ${ver.stderr || 'error desconocido'}`);
   }
 
-  await detectImpersonateSupport();
+  await Promise.all([detectImpersonateSupport(), detectPotProvider()]);
 
   if (process.env.YTDLP_AUTO_UPDATE !== 'false') {
     const upd = await execYtDlpSimple(['-U'], 45000);
@@ -277,6 +304,7 @@ export function getEngineDiagnostics() {
   return {
     ytdlpVersion: engineStatus.ytdlpVersion,
     impersonateAvailable: engineStatus.impersonateAvailable,
+    potProviderAvailable: engineStatus.potProviderAvailable,
     cookiesConfigured: hasCookiesConfigured(),
     proxyConfigured: Boolean((process.env.YTDLP_PROXY || '').trim()),
     playerClient: (process.env.YTDLP_PLAYER_CLIENT || '').trim() || 'default',
@@ -492,16 +520,18 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
     }
   }, JOB_TTL_MS);
 
-  const target = searchQuery ? `ytsearch1:${searchQuery}` : url;
-  const platformKey = searchQuery ? 'youtube' : detectPlatform(url || '').key;
+  const baseTarget = searchQuery ? `ytsearch1:${searchQuery}` : url;
+  const basePlatformKey = searchQuery ? 'youtube' : detectPlatform(url || '').key;
   const safeBase = title ? sanitizeFilename(title) : '%(title).100s';
   const outputTemplate = path.join(jobDir, `${safeBase}.%(ext)s`);
 
-  const buildArgs = (ytOpts = {}) => {
+  const buildArgs = (ytOpts = {}, { targetOverride = '', platformOverride = '' } = {}) => {
+    const activePlatform = platformOverride || basePlatformKey;
+    const activeTarget = targetOverride || baseTarget;
     const args = [
       '--newline',
       '--no-playlist',
-      ...getCommonYtDlpArgs(platformKey, ytOpts),
+      ...getCommonYtDlpArgs(activePlatform, ytOpts),
       '-o',
       outputTemplate,
     ];
@@ -525,7 +555,7 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
       args.push('-f', formatStr, '--merge-output-format', 'mp4', '--add-metadata');
     }
 
-    args.push(target);
+    args.push(activeTarget);
     return args;
   };
 
@@ -552,8 +582,27 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
     }
   };
 
-  const startAttempt = (ytOpts = {}, isRetry = false) => {
-    const proc = spawn('yt-dlp', buildArgs(ytOpts), { windowsHide: true });
+  const cleanupJobDir = async () => {
+    try {
+      const leftover = await fs.readdir(jobDir);
+      await Promise.all(leftover.map((f) => fs.rm(path.join(jobDir, f), { force: true })));
+    } catch {
+      // ignore cleanup error
+    }
+  };
+
+  const startAttempt = (ytOpts = {}, attemptStage = 'primary') => {
+    const isSoundCloudFallback = attemptStage === 'soundcloud';
+    const cleanQuery = String(searchQuery || '')
+      .replace(/\bofficial\s+audio\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const args = isSoundCloudFallback
+      ? buildArgs({}, { targetOverride: `scsearch1:${cleanQuery}`, platformOverride: 'soundcloud' })
+      : buildArgs(ytOpts);
+
+    const proc = spawn('yt-dlp', args, { windowsHide: true });
     let stderrBuf = '';
 
     proc.stdout.on('data', (chunk) => {
@@ -578,28 +627,36 @@ export async function createDownloadJob({ url, searchQuery, mode = 'audio', qual
 
     proc.on('close', async (code) => {
       if (code !== 0) {
-        if (!isRetry && shouldRetryYouTube(stderrBuf, platformKey)) {
+        if (attemptStage === 'primary' && shouldRetryYouTube(stderrBuf, basePlatformKey)) {
           const fallbackOpts = getYouTubeFallbackOptions(stderrBuf);
           console.warn(
             `[yt-dlp] download falló, reintentando con client=${fallbackOpts.playerClientOverride}, skipWebpage=${fallbackOpts.skipWebpage}, impersonate=${fallbackOpts.impersonateOverride || 'none'}...`
           );
-          try {
-            const leftover = await fs.readdir(jobDir);
-            await Promise.all(leftover.map((f) => fs.rm(path.join(jobDir, f), { force: true })));
-          } catch {
-            // ignore cleanup error
-          }
+          await cleanupJobDir();
           job.progress = 0;
           job.speed = '';
           job.phase = 'Reintentando con cliente alternativo de YouTube...';
           emitUpdate();
-          startAttempt(fallbackOpts, true);
+          startAttempt(fallbackOpts, 'yt-retry');
           return;
         }
 
-        console.error(`[yt-dlp] download error (${platformKey}):\n${redactSecrets(stderrBuf)}`);
+        // Spotify fallback: if YouTube fails (e.g. 429 on cloud IP), search SoundCloud automatically
+        if (searchQuery && cleanQuery && !isSoundCloudFallback) {
+          console.warn(`[yt-dlp] YouTube falló para Spotify ("${cleanQuery}"), probando fallback en SoundCloud...`);
+          await cleanupJobDir();
+          job.progress = 0;
+          job.speed = '';
+          job.phase = 'YouTube ocupado · Buscando audio en SoundCloud...';
+          emitUpdate();
+          startAttempt({}, 'soundcloud');
+          return;
+        }
+
+        const errPlatform = isSoundCloudFallback ? 'soundcloud' : basePlatformKey;
+        console.error(`[yt-dlp] download error (${errPlatform}):\n${redactSecrets(stderrBuf)}`);
         job.status = 'error';
-        job.error = formatYtDlpError(stderrBuf, platformKey);
+        job.error = formatYtDlpError(stderrBuf, errPlatform);
         emitUpdate();
         return;
       }

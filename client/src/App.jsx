@@ -127,19 +127,13 @@ export default function App() {
 
   // Check cloud & local engine health on mount
   useEffect(() => {
-    checkEnginesStatus().then(({ cloudOnline, localOnline, isMobile: mobile }) => {
+    checkEnginesStatus().then(({ cloudOnline, localOnline }) => {
       const anyOnline = cloudOnline || localOnline;
       setEngineOnline(anyOnline);
       if (!anyOnline) {
         setIsland({ status: 'error', text: 'Motor de descargas desconectado' });
-      } else if (mobile) {
-        setIsland({ status: 'idle', text: 'Listo · TikTok, SoundCloud e Instagram' });
-      } else if (cloudOnline && localOnline) {
-        setIsland({ status: 'idle', text: 'Listo · Servidor + YouTube local activos' });
-      } else if (localOnline) {
-        setIsland({ status: 'idle', text: 'Listo · Motor local (PC) activo' });
       } else {
-        setIsland({ status: 'idle', text: 'Listo · Servidor activo (YouTube en PC local)' });
+        setIsland({ status: 'idle', text: 'Listo · Pega un enlace para empezar' });
       }
     });
   }, []);
@@ -552,9 +546,7 @@ export default function App() {
           <section className="text-center mb-8">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full glass-pill text-[11px] font-medium text-muted mb-4 tracking-wide uppercase">
               <span className="w-1.5 h-1.5 rounded-full bg-[#FF3D6E]" />
-              {isMobile
-                ? 'TikTok · SoundCloud · Instagram'
-                : 'YouTube (PC local) · Spotify · SoundCloud · TikTok · Instagram'}
+              YouTube · Spotify · SoundCloud · TikTok · Instagram
             </div>
             <h1 className="text-3xl sm:text-5xl font-semibold tracking-tight leading-[1.1] mb-3">
               Descarga cualquier medio,
